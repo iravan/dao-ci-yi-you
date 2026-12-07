@@ -1,83 +1,46 @@
 # Hosting plan
 
-Where the page and the comment service run, and what is still open. The build spec is [TECHNICAL.md](TECHNICAL.md).
+Where the page and the comment API run, and what is still open. The build spec is [TECHNICAL.md](TECHNICAL.md).
 
 ## Now
 
-One Vercel project, two services, from [vercel.json](vercel.json):
+One Vercel project from [vercel.json](vercel.json), with **Framework Preset** set to **Other** (`"framework": null`):
 
-| Service | Root | Runtime | Public path |
+| Piece | Source | Build / Runtime | Public path |
 | --- | --- | --- | --- |
-| `web` | `web` | Next.js static export | `/(.*)` |
-| `server` | `server` | Rust | `/api/(.*)` |
+| Static page | `web/` | Next.js static export (`web/out`) | `/` and static assets |
+| Rust API | `api/index.rs` + `server/` | Official Vercel Rust Runtime (`vercel_runtime` 2.x + Axum, `maxDuration: 10`) | `/api/(.*)` → `/api/index` |
 
-The page is at https://dao-ci-yi-you.vercel.app. Reads work: `GET /api/areas` and `GET /api/areas/{area}/comments` both answer, and `POST` without a token answers `401`. Redis is Upstash through the Vercel Marketplace, `rediss://`, and Supabase is connected through the Marketplace too.
+The page is at https://dao-ci-yi-you.vercel.app. Redis is Upstash through the Vercel Marketplace (`rediss://`), and Supabase is connected through the Marketplace too.
 
-## What Vercel cannot do
+## Why stateless Vercel Functions
 
-Sign-in works. Holding a token does not. `POST /api/areas/{area}/comments` needs `token:{user}` in Redis, and that key is written only by `Store::release` (`server/src/store.rs`), which is driven by the 60-second loop in `server/src/lib.rs` and delivers its result through the in-process `Hub` over `/api/ws`.
+Vercel Fluid Compute bills **Fluid Provisioned Memory** in GB-hours for the wall-clock duration that a function instance has at least one request in-flight (including I/O wait), and pauses billing as soon as the instance goes idle.
 
-| Piece | On Vercel | Why |
-| --- | --- | --- |
-| Sign-in, Supabase JWT | works | plain HTTP and JWKS |
-| Presence heartbeat | no | sent over the socket every 15 seconds |
-| `active` membership | no | depends on that heartbeat |
-| 1-in-4 token draw | no | the timer lives in a process that does not persist |
-| `token:{user}` | never written | only `release` writes it |
-| Token delivery | no | `Hub` is in memory, and the upgrade times out |
+Previously, deploying `server/` as a long-lived service with `/api/ws` (WebSocket), `/api/events` (SSE), and an in-process 1-second timer either failed to upgrade WebSockets on serverless routing or kept instances pinned open continuously, burning Fluid Provisioned Memory for every open browser tab.
 
-Measured: a real WebSocket upgrade to `/api/ws` times out with no `101`. A production build takes 4 to 6 minutes, and every deploy recompiles cargo from scratch.
+The backend now uses short-lived stateless HTTP endpoints only:
 
-The state itself is fine. `presence:{user}`, `active`, and `token:{user}` all live in Upstash, so every instance sees the same thing. Only the process lifetime and the push transport are missing.
+| Piece | How it works on Vercel Functions |
+| --- | --- |
+| Sign-in, Supabase JWT | Checked via `Authorization: Bearer` against Supabase JWKS (cached in memory across warm invocations) |
+| Config (`GET /api/config`) | Answered without opening Redis; `Cache-Control` lets the Vercel CDN cache it at the edge |
+| Presence & token grant (`POST /api/heartbeat`) | 15-second HTTP heartbeat while the tab is visible; one Lua script refreshes `presence:{user}` (`EX 45`) and lazily grants `token:{user}` (`EX 45`) after `TOKEN_RELEASE_SECS` |
+| Stale cleanup | Redis TTLs (`EX 45`) automatically expire `presence:{user}`, `wait:{user}`, and `token:{user}` when a tab closes or hides |
+| Comment expiry sweep | Throttled lazy sweep (`SET sweep:lock 1 EX 60 NX`) on `GET /api/areas` runs at most once per minute across all instances and does zero work when the app is idle |
+| Comment & map updates | Immediate update from `POST` response, plus visibility-aware polling (20s on an open sheet, 60s on the viewport) |
 
-## What a host must provide
+## Lowering Fluid Provisioned Memory in Dashboard
 
-1. A process that stays up, so the 60-second sweep and draw keep running.
-2. WebSocket passthrough with no idle timeout under about 20 seconds. The page sends a heartbeat every 15.
-3. Outbound TLS for `rediss://`. Already in `server/Cargo.toml`.
-4. A container or a binary. [server/Dockerfile](server/Dockerfile) is ready.
-5. A region near the users. Requests have been served from `hkg1`.
+1. **Framework Preset**: Set to **Other** under **Project Settings → Build and Deployment → Framework Settings** (matching `"framework": null` in `vercel.json`).
+2. **Function Memory / CPU**: Under **Project Settings → Functions → Function CPU**, keep the default **2 GB / 1 vCPU** (Fluid Compute ignores memory settings in `vercel.json`).
+3. **Function Region**: Deploy functions in the region closest to your Upstash Redis database (for example `hkg1` or `sin1`) so Redis round-trips stay short and requests finish quickly.
 
-## Options
+## Alternative: Standalone container
 
-| Host | WebSocket | Always on | Runs the image | Rough cost | Notes |
-| --- | --- | --- | --- | --- | --- |
-| Fly.io | yes | yes, once machines stop scaling to zero | yes | $2 to $5 a month | Set `min_machines_running = 1` and `auto_stop_machines = false`. Region `hkg` or `sin`. |
-| Railway | yes | yes | yes | $5 a month | Deploy from the repository or the Dockerfile. Least configuration. |
-| Render | yes | paid only | yes | $7 a month | The free web service spins down after about 15 idle minutes, which stops the timer. |
-| VPS and Docker | yes | yes | yes | €4 to €6 a month | Cheapest at scale. You own TLS, restarts, and monitoring. |
-| Google Cloud Run | yes, with tuning | no by default | yes | usage | The default request timeout of 300 seconds kills sockets. Needs `--min-instances=1` and always-allocated CPU. |
-| Azure Container Apps | yes | `minReplicas: 1` | yes | usage | Same shape as Cloud Run. |
-| Cloudflare Workers | yes, with Durable Objects | yes | no | low | Would mean porting Axum to wasm and Redis to the Upstash REST API. |
-| Vercel, Netlify | no | no | no | none | The limits above. |
-
-## Recommendation
-
-Fly.io. It takes the Dockerfile as it is, two lines of `fly.toml` keep the process alive, `hkg` sits next to the users, and the deploy job is one command with `FLY_API_TOKEN` as the only secret. Railway is the alternative when nobody wants to think about machines.
-
-The image is already built and tested by [server.yml](.github/workflows/server.yml): `cargo fmt --check` and `cargo test` against a Redis service, then a Docker build with the layer cache in GitHub Actions. The deploy step is the only part left, and every host needs `REDIS_URL`, `CORS_ORIGINS`, and `SUPABASE_URL` (or `SUPABASE_JWKS_URL`).
-
-## The move
-
-1. Add the host configuration and the deploy job to `server.yml`.
-2. In `vercel.json`, drop the `server` service and the `/api/(.*)` rewrite. Keep `web`.
-3. Set `NEXT_PUBLIC_API_URL=https://<api-host>/api` for the page and `CORS_ORIGINS=https://dao-ci-yi-you.vercel.app` for the API. The routes keep their `/api` prefix, so the value ends in `/api`.
-4. Redeploy. Vercel then builds only the static page, and no Rust build minutes are spent.
-5. Verify `GET /api/areas` through the new host, then a real `wss://<api-host>/api/ws` upgrade, then `POST` with a signed-in token.
-
-## The other way
-
-Keep Vercel and drop the socket for request and response:
-
-- `POST /api/presence`: the 15-second heartbeat becomes an HTTP call that writes `presence:{user}` and `active`. `Store::heartbeat` already does the work.
-- `GET /api/token`: lazily runs the draw for this user and returns the token. Any instance can answer, because the state is in Redis.
-- The page polls every 15 seconds while visible.
-- A Vercel cron hits an endpoint once a minute for the sweep and the stale `active` cleanup, replacing the in-process timer.
-
-Cost: the token arrives up to one poll late, the arrival animation loses its push, and there are more requests. This changes the transport documented in [TECHNICAL.md](TECHNICAL.md), so that section would need to change with it.
+`server/` still builds a standalone binary (`cargo run` in `server/`) and [server/Dockerfile](server/Dockerfile) still packages it for container hosts (Fly.io, Railway, Render, or local Docker) using the exact same stateless HTTP routes.
 
 ## Open
 
-- Apple, Google, and Facebook are still disabled at Supabase, so sign-in answers `provider is not enabled`. The page and the API are wired for it.
-- `service_role`, the JWT secret, and the database password were handled outside their boundary during setup. Rotating them in Supabase is the safe move. Nothing in this repository uses them.
-- The API stays read-only until either this plan's move or its alternative is done.
+- Confirm enabled OAuth providers (Google, Apple, Facebook) in the Supabase project match `SSO_PROVIDERS` and `NEXT_PUBLIC_SSO_PROVIDERS`.
+- Move the basemap off `tile.openstreetmap.org` to a production tile host before a high-traffic public launch, keeping OpenStreetMap attribution.

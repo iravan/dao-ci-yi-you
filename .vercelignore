@@ -1,4 +1,5 @@
 # Build output and dependencies are rebuilt on Vercel.
+target
 server/target
 web/node_modules
 web/.next

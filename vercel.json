@@ -1,28 +1,18 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "services": {
-    "server": {
-      "root": "server",
-      "runtime": "rust",
-      "entrypoint": "src/main.rs"
-    },
-    "web": {
-      "root": "web",
-      "framework": "nextjs"
+  "framework": null,
+  "installCommand": "cd web && bun install --frozen-lockfile",
+  "buildCommand": "cd web && bun run build",
+  "outputDirectory": "web/out",
+  "functions": {
+    "api/index.rs": {
+      "maxDuration": 10
     }
   },
   "rewrites": [
     {
       "source": "/api/(.*)",
-      "destination": {
-        "service": "server"
-      }
-    },
-    {
-      "source": "/(.*)",
-      "destination": {
-        "service": "web"
-      }
+      "destination": "/api/index"
     }
   ]
 }

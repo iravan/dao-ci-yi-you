@@ -1,8 +1,9 @@
 use crate::area::{self, COMMENT_TTL_SECS, PRESENCE_TTL_SECS};
-use crate::hub::Hub;
 use chrono::{DateTime, Utc};
 use redis::aio::ConnectionManager;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 const POST_SCRIPT: &str = r#"
@@ -22,7 +23,53 @@ local count = redis.call('INCR', KEYS[6])
 if tonumber(count) >= 2 then
   redis.call('GEOADD', KEYS[7], ARGV[7], ARGV[8], ARGV[1])
 end
+redis.call('SET', KEYS[8], ARGV[9], 'EX', ARGV[10])
 return count
+"#;
+
+const HEARTBEAT_SCRIPT: &str = r#"
+local area = ARGV[1]
+local now = tonumber(ARGV[2])
+local ttl = tonumber(ARGV[3])
+local release = tonumber(ARGV[4])
+local user = ARGV[5]
+
+redis.call('SET', KEYS[1], area, 'EX', ttl)
+redis.call('ZADD', KEYS[4], now, user)
+
+local token = redis.call('GET', KEYS[2])
+if token == area then
+  redis.call('EXPIRE', KEYS[2], ttl)
+  redis.call('DEL', KEYS[3])
+  return {1, 0, 0}
+end
+
+if token then
+  redis.call('DEL', KEYS[2])
+  redis.call('SET', KEYS[3], area .. '|' .. tostring(now + release), 'EX', ttl)
+  return {0, 1, release}
+end
+
+local wait_raw = redis.call('GET', KEYS[3])
+if wait_raw then
+  local sep = string.find(wait_raw, '|', 1, true)
+  if sep then
+    local wait_area = string.sub(wait_raw, 1, sep - 1)
+    local wait_until = tonumber(string.sub(wait_raw, sep + 1)) or 0
+    if wait_area == area then
+      if wait_until <= now then
+        redis.call('SET', KEYS[2], area, 'EX', ttl)
+        redis.call('DEL', KEYS[3])
+        return {1, 0, 0}
+      end
+      redis.call('EXPIRE', KEYS[3], ttl)
+      return {0, 0, wait_until - now}
+    end
+  end
+end
+
+redis.call('SET', KEYS[3], area .. '|' .. tostring(now + release), 'EX', ttl)
+return {0, 0, release}
 "#;
 
 const FORGET_SCRIPT: &str = r#"
@@ -46,6 +93,54 @@ return count
 pub struct Store {
     redis: ConnectionManager,
     step: f64,
+    release_secs: u64,
+}
+
+#[derive(Clone)]
+pub struct LazyStore {
+    redis_url: String,
+    step: f64,
+    release_secs: u64,
+    inner: Arc<OnceCell<Store>>,
+}
+
+impl LazyStore {
+    pub fn lazy(redis_url: String, step: f64, release_secs: u64) -> Self {
+        Self {
+            redis_url,
+            step,
+            release_secs,
+            inner: Arc::new(OnceCell::new()),
+        }
+    }
+
+    pub fn from_store(store: Store) -> Self {
+        let step = store.step;
+        let release_secs = store.release_secs;
+        let cell = OnceCell::new();
+        let _ = cell.set(store);
+        Self {
+            redis_url: String::new(),
+            step,
+            release_secs,
+            inner: Arc::new(cell),
+        }
+    }
+
+    pub fn step(&self) -> f64 {
+        self.step
+    }
+
+    pub async fn get(&self) -> Result<&Store, ()> {
+        self.inner
+            .get_or_try_init(|| async {
+                let redis = connect(&self.redis_url).await.map_err(|err| {
+                    eprintln!("redis connect failed: {err}");
+                })?;
+                Ok(Store::new(redis, self.step, self.release_secs))
+            })
+            .await
+    }
 }
 
 #[derive(Debug)]
@@ -78,6 +173,15 @@ pub struct BusyArea {
     pub west: f64,
 }
 
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct HeartbeatReply {
+    pub area: String,
+    pub token: Option<String>,
+    pub cleared: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<u64>,
+}
+
 #[derive(Serialize, Clone)]
 pub struct ExpiredNote {
     pub id: String,
@@ -86,8 +190,12 @@ pub struct ExpiredNote {
 }
 
 impl Store {
-    pub fn new(redis: ConnectionManager, step: f64) -> Self {
-        Self { redis, step }
+    pub fn new(redis: ConnectionManager, step: f64, release_secs: u64) -> Self {
+        Self {
+            redis,
+            step,
+            release_secs,
+        }
     }
 
     pub fn step(&self) -> f64 {
@@ -110,10 +218,11 @@ impl Store {
         let body = serde_json::to_string(&stored).map_err(|_| PostError::Redis)?;
         let score = Utc::now().timestamp();
         let (lon, lat) = cell_center(area, self.step).ok_or(PostError::Redis)?;
+        let wait_value = format!("{area}|{}", score + self.release_secs as i64);
         let mut redis = self.redis.clone();
         let code: i64 = redis::cmd("EVAL")
             .arg(POST_SCRIPT)
-            .arg(7)
+            .arg(8)
             .arg(format!("token:{user}"))
             .arg(format!("presence:{user}"))
             .arg(format!("comment:{id}"))
@@ -121,6 +230,7 @@ impl Store {
             .arg("expire")
             .arg(format!("count:{area}"))
             .arg("busy")
+            .arg(format!("wait:{user}"))
             .arg(area)
             .arg(body)
             .arg(score)
@@ -129,6 +239,8 @@ impl Store {
             .arg(score + COMMENT_TTL_SECS)
             .arg(lon)
             .arg(lat)
+            .arg(wait_value)
+            .arg(PRESENCE_TTL_SECS)
             .query_async(&mut redis)
             .await
             .map_err(|_| PostError::Redis)?;
@@ -148,28 +260,46 @@ impl Store {
     }
 
     pub async fn comments(&self, area: &str) -> Result<Vec<Comment>, ()> {
-        let ids = self.live_ids(area).await?;
-        let mut comments = Vec::new();
         let mut redis = self.redis.clone();
-        for id in ids {
-            let raw: Option<String> = redis::cmd("GET")
-                .arg(format!("comment:{id}"))
-                .query_async(&mut redis)
-                .await
-                .map_err(|_| ())?;
-            let Some(raw) = raw else {
-                continue;
-            };
-            let stored: StoredComment = match serde_json::from_str(&raw) {
-                Ok(stored) => stored,
-                Err(_) => continue,
-            };
-            comments.push(Comment {
-                id,
-                text: stored.text,
-                area: stored.area,
-                created_at: stored.created_at,
-            });
+        let ids: Vec<String> = redis::cmd("ZRANGE")
+            .arg(format!("area:{area}"))
+            .arg(0)
+            .arg(-1)
+            .query_async(&mut redis)
+            .await
+            .map_err(|_| ())?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut mget = redis::cmd("MGET");
+        for id in &ids {
+            mget.arg(format!("comment:{id}"));
+        }
+        let raws: Vec<Option<String>> = mget.query_async(&mut redis).await.map_err(|_| ())?;
+        let mut comments = Vec::with_capacity(ids.len());
+        for (id, raw) in ids.into_iter().zip(raws) {
+            match raw {
+                Some(body) if !expired(&body) => {
+                    if let Ok(stored) = serde_json::from_str::<StoredComment>(&body) {
+                        comments.push(Comment {
+                            id,
+                            text: stored.text,
+                            area: stored.area,
+                            created_at: stored.created_at,
+                        });
+                    }
+                }
+                raw => {
+                    self.forget(area, &id).await?;
+                    if raw.is_some() {
+                        let _: i32 = redis::cmd("DEL")
+                            .arg(format!("comment:{id}"))
+                            .query_async(&mut redis)
+                            .await
+                            .map_err(|_| ())?;
+                    }
+                }
+            }
         }
         Ok(comments)
     }
@@ -221,57 +351,37 @@ impl Store {
         user: &str,
         latitude: f64,
         longitude: f64,
-    ) -> Result<(String, bool), ()> {
+    ) -> Result<HeartbeatReply, ()> {
         let area = area::area_id(latitude, longitude, self.step);
         let now = Utc::now().timestamp();
         let mut redis = self.redis.clone();
-        let _: () = redis::pipe()
-            .cmd("SET")
+        let result: Vec<i64> = redis::cmd("EVAL")
+            .arg(HEARTBEAT_SCRIPT)
+            .arg(4)
             .arg(format!("presence:{user}"))
-            .arg(&area)
-            .arg("EX")
-            .arg(PRESENCE_TTL_SECS)
-            .cmd("ZADD")
+            .arg(format!("token:{user}"))
+            .arg(format!("wait:{user}"))
             .arg("active")
+            .arg(&area)
             .arg(now)
+            .arg(PRESENCE_TTL_SECS)
+            .arg(self.release_secs as i64)
             .arg(user)
             .query_async(&mut redis)
             .await
             .map_err(|_| ())?;
-        let token: Option<String> = redis::cmd("GET")
-            .arg(format!("token:{user}"))
-            .query_async(&mut redis)
-            .await
-            .map_err(|_| ())?;
-        let cleared = if token.as_deref().is_some_and(|held| held != area) {
-            let _: () = redis::pipe()
-                .cmd("DEL")
-                .arg(format!("token:{user}"))
-                .cmd("SADD")
-                .arg("waiting")
-                .arg(user)
-                .query_async(&mut redis)
-                .await
-                .map_err(|_| ())?;
-            true
-        } else if token.is_none() {
-            let _: i32 = redis::cmd("SADD")
-                .arg("waiting")
-                .arg(user)
-                .query_async(&mut redis)
-                .await
-                .map_err(|_| ())?;
-            false
-        } else {
-            let _: i32 = redis::cmd("SREM")
-                .arg("waiting")
-                .arg(user)
-                .query_async(&mut redis)
-                .await
-                .map_err(|_| ())?;
-            false
-        };
-        Ok((area, cleared))
+        if result.len() < 3 {
+            return Err(());
+        }
+        let has_token = result[0] != 0;
+        let cleared = result[1] != 0;
+        let retry = result[2];
+        Ok(HeartbeatReply {
+            token: has_token.then(|| area.clone()),
+            area,
+            cleared,
+            retry_after: (!has_token && retry > 0).then_some(retry as u64),
+        })
     }
 
     pub async fn token(&self, user: &str) -> Option<String> {
@@ -284,9 +394,35 @@ impl Store {
             .flatten()
     }
 
+    /// Runs `sweep` at most once per `min_interval_secs` across all function
+    /// instances so idle deployments do zero background work.
+    pub async fn maybe_sweep(&self, min_interval_secs: u64) -> Result<(), ()> {
+        let mut redis = self.redis.clone();
+        let acquired: redis::Value = redis::cmd("SET")
+            .arg("sweep:lock")
+            .arg("1")
+            .arg("EX")
+            .arg(min_interval_secs)
+            .arg("NX")
+            .query_async(&mut redis)
+            .await
+            .map_err(|_| ())?;
+        if matches!(acquired, redis::Value::Okay) {
+            let _ = self.sweep().await?;
+        }
+        Ok(())
+    }
+
     pub async fn sweep(&self) -> Result<Vec<ExpiredNote>, ()> {
         let now = Utc::now().timestamp();
         let mut redis = self.redis.clone();
+        let _: i64 = redis::cmd("ZREMRANGEBYSCORE")
+            .arg("active")
+            .arg("-inf")
+            .arg(format!("({}", now - PRESENCE_TTL_SECS))
+            .query_async(&mut redis)
+            .await
+            .map_err(|_| ())?;
         let due: Vec<String> = redis::cmd("ZRANGEBYSCORE")
             .arg("expire")
             .arg("-inf")
@@ -313,108 +449,6 @@ impl Store {
             });
         }
         Ok(expired)
-    }
-
-    pub async fn release<F>(&self, hub: &Hub, mut draw: F) -> Result<(), ()>
-    where
-        F: FnMut() -> bool,
-    {
-        let now = Utc::now().timestamp();
-        let mut redis = self.redis.clone();
-        let stale: Vec<String> = redis::cmd("ZRANGEBYSCORE")
-            .arg("active")
-            .arg("-inf")
-            .arg(format!("({}", now - PRESENCE_TTL_SECS))
-            .query_async(&mut redis)
-            .await
-            .map_err(|_| ())?;
-        for user in stale {
-            let _: i32 = redis::cmd("ZREM")
-                .arg("active")
-                .arg(&user)
-                .query_async(&mut redis)
-                .await
-                .map_err(|_| ())?;
-            let removed: i32 = redis::cmd("DEL")
-                .arg(format!("token:{user}"))
-                .query_async(&mut redis)
-                .await
-                .map_err(|_| ())?;
-            let _: i32 = redis::cmd("SREM")
-                .arg("waiting")
-                .arg(&user)
-                .query_async(&mut redis)
-                .await
-                .map_err(|_| ())?;
-            if removed > 0 {
-                hub.send(&user, r#"{"type":"token_cleared"}"#);
-            }
-        }
-        let waiting: Vec<String> = redis::cmd("SMEMBERS")
-            .arg("waiting")
-            .query_async(&mut redis)
-            .await
-            .map_err(|_| ())?;
-        for user in waiting {
-            if !draw() {
-                continue;
-            }
-            let area: Option<String> = redis::cmd("GET")
-                .arg(format!("presence:{user}"))
-                .query_async(&mut redis)
-                .await
-                .map_err(|_| ())?;
-            let Some(area) = area else {
-                continue;
-            };
-            let _: () = redis::pipe()
-                .cmd("SET")
-                .arg(format!("token:{user}"))
-                .arg(&area)
-                .cmd("SREM")
-                .arg("waiting")
-                .arg(&user)
-                .query_async(&mut redis)
-                .await
-                .map_err(|_| ())?;
-            hub.send(
-                &user,
-                &serde_json::json!({"type": "token", "area": area}).to_string(),
-            );
-        }
-        Ok(())
-    }
-
-    async fn live_ids(&self, area: &str) -> Result<Vec<String>, ()> {
-        let mut redis = self.redis.clone();
-        let ids: Vec<String> = redis::cmd("ZRANGE")
-            .arg(format!("area:{area}"))
-            .arg(0)
-            .arg(-1)
-            .query_async(&mut redis)
-            .await
-            .map_err(|_| ())?;
-        let mut live = Vec::new();
-        for id in ids {
-            let raw: Option<String> = redis::cmd("GET")
-                .arg(format!("comment:{id}"))
-                .query_async(&mut redis)
-                .await
-                .map_err(|_| ())?;
-            if raw.as_deref().is_none_or(|body| expired(body)) {
-                self.forget(area, &id).await?;
-                if raw.is_some() {
-                    let _: i32 = redis::cmd("DEL")
-                        .arg(format!("comment:{id}"))
-                        .query_async(&mut redis)
-                        .await
-                        .map_err(|_| ())?;
-                }
-                continue;
-            }
-            live.push(id);
-        }
-        Ok(live)
     }
 
     async fn geosearch(

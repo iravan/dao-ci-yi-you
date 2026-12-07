@@ -1,0 +1,20 @@
+[package]
+name = "dao-ci-yi-you-api"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "index"
+path = "api/index.rs"
+
+[dependencies]
+server = { path = "server" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tower = "0.5"
+vercel_runtime = { version = "2", features = ["axum"] }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+opt-level = 3
+strip = true

@@ -1,10 +1,10 @@
 pub mod area;
 pub mod auth;
-pub mod hub;
 pub mod routes;
 pub mod store;
 
 use axum::http::{header, HeaderValue, Method};
+use axum::Router;
 use routes::{router, AppState};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -167,6 +167,28 @@ fn area_step() -> Result<f64, String> {
     }
 }
 
+/// Builds the stateless Axum router shared by the Vercel Function entrypoint
+/// and the local HTTP server.
+pub fn app(config: &Config) -> Router {
+    let state = AppState {
+        store: store::LazyStore::lazy(
+            config.redis_url.clone(),
+            config.area_step,
+            config.token_release_secs,
+        ),
+        auth: auth::Auth::new(
+            config.hs_secret.clone(),
+            config.jwks_url.clone(),
+            sso_providers(),
+        ),
+    };
+    let cors = CorsLayer::new()
+        .allow_origin(config.cors_origins.clone())
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]);
+    router(state).layer(cors)
+}
+
 pub async fn serve(config: Config) -> Result<(), String> {
     match &config.jwks_url {
         Some(url) => println!("checking tokens with {url}"),
@@ -177,33 +199,13 @@ pub async fn serve(config: Config) -> Result<(), String> {
         .map_err(|err| err.to_string())?;
     println!("blocks are {}° on a side", config.area_step);
     let state = AppState {
-        store: store::Store::new(redis, config.area_step),
+        store: store::LazyStore::from_store(store::Store::new(
+            redis,
+            config.area_step,
+            config.token_release_secs,
+        )),
         auth: auth::Auth::new(config.hs_secret, config.jwks_url, sso_providers()),
-        hub: hub::Hub::default(),
-        live: tokio::sync::broadcast::channel(64).0,
     };
-    let clock_state = state.clone();
-    let release_secs = config.token_release_secs;
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(release_secs));
-        tick.tick().await;
-        loop {
-            tick.tick().await;
-            match clock_state.store.sweep().await {
-                Ok(expired) => {
-                    for note in expired {
-                        if let Ok(body) = serde_json::to_string(&note) {
-                            let _ = clock_state.live.send(body);
-                        }
-                    }
-                }
-                Err(()) => eprintln!("comment sweep failed"),
-            }
-            if let Err(()) = clock_state.store.release(&clock_state.hub, || true).await {
-                eprintln!("token release failed");
-            }
-        }
-    });
     let cors = CorsLayer::new()
         .allow_origin(config.cors_origins)
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])

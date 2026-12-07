@@ -1,4 +1,5 @@
-# The API host builds this image; Vercel does not build Rust.
+# Optional standalone container image for self-hosting `server/`.
+# On Vercel, `api/index.rs` is compiled directly by the Vercel Rust Runtime instead.
 FROM rust:1.99-bookworm AS build
 WORKDIR /app
 

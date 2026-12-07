@@ -12,7 +12,7 @@ export class ApiError extends Error {
   }
 }
 
-// The page and the API share one origin: `/api` is rewritten to the Rust service.
+// The page and the API share one origin: `/api` is rewritten to the Rust function.
 export const apiBase = (process.env.NEXT_PUBLIC_API_URL ?? "/api").replace(
   /\/+$/,
   "",
@@ -25,18 +25,12 @@ type ApiComment = {
   created_at: string;
 };
 
-export function eventsUrl(base: string): string {
-  return `${base}/events`;
-}
-
-export function socketUrl(base: string): string {
-  // A relative base resolves against the page origin.
-  const url = new URL(`${base}/ws`, window.location.origin);
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  url.search = "";
-  url.hash = "";
-  return url.toString();
-}
+export type HeartbeatReply = {
+  area: string;
+  token: string | null;
+  cleared: boolean;
+  retry_after?: number | null;
+};
 
 export async function loadStep(): Promise<number | null> {
   const response = await fetch(`${apiBase}/config`);
@@ -46,6 +40,30 @@ export async function loadStep(): Promise<number | null> {
   return typeof step === "number" && Number.isFinite(step) && step > 0
     ? step
     : null;
+}
+
+export async function sendHeartbeat(
+  latitude: number,
+  longitude: number,
+  accessToken: string,
+  signal?: AbortSignal,
+): Promise<HeartbeatReply> {
+  const response = await fetch(`${apiBase}/heartbeat`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ latitude, longitude }),
+    signal,
+  });
+  const body = (await response.json().catch(() => null)) as
+    | (HeartbeatReply & { error?: string })
+    | null;
+  if (!response.ok || !body?.area) {
+    throw new ApiError(serverErrorKey(body?.error));
+  }
+  return body;
 }
 
 export async function loadAreas(bounds: {

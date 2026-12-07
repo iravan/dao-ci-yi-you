@@ -8,20 +8,17 @@ import type { Session } from "@supabase/supabase-js";
 import {
   apiBase,
   ApiError,
-  eventsUrl,
   loadAreas,
   loadComments,
   loadStep,
   postComment,
-  socketUrl,
+  sendHeartbeat,
 } from "@/lib/api";
 import {
   areaId,
   busyFromCounts,
   DEFAULT_STEP,
   formatBlock,
-  parseArea,
-  southwest,
 } from "@/lib/area";
 import { demoEnabled } from "@/lib/demo";
 import { LOCALES } from "@/lib/i18n";
@@ -38,6 +35,10 @@ const MapStage = dynamic(() => import("@/components/map-stage"), {
   ssr: false,
   loading: () => <MapLoading />,
 });
+
+const HEARTBEAT_INTERVAL_MS = 15_000;
+const COMMENTS_POLL_MS = 20_000;
+const AREAS_POLL_MS = 60_000;
 
 const SSO: { id: Provider; key: MessageKey }[] = [
   { id: "google", key: "auth.google" },
@@ -154,8 +155,10 @@ export function VisitApp({ demo: forcedDemo = false }: { demo?: boolean }) {
   const boundsRef = useRef<Bounds | null>(null);
   const selectedRef = useRef<string | null>(null);
   selectedRef.current = selected;
+  const stepRef = useRef(step);
+  stepRef.current = step;
   const fixRef = useRef<{ latitude: number; longitude: number } | null>(null);
-  const beatRef = useRef<(() => void) | null>(null);
+  const beatRef = useRef<((delayMs?: number) => void) | null>(null);
   const flewRef = useRef(false);
 
   useEffect(() => {
@@ -190,101 +193,79 @@ export function VisitApp({ demo: forcedDemo = false }: { demo?: boolean }) {
     const accessToken = session?.access_token;
     if (demo || !accessToken || !apiBase) return;
     let stop = false;
-    let socket: WebSocket | null = null;
     let timer = 0;
-    let retry = 0;
+    let inFlight = false;
     let attempts = 0;
+    let controller: AbortController | null = null;
 
-    const connect = () => {
-      if (stop) return;
-      let ready = false;
-      socket = new WebSocket(socketUrl(apiBase));
-      const sendBeat = () => {
-        const current = fixRef.current;
-        if (!ready || document.hidden || !current || socket?.readyState !== WebSocket.OPEN) {
-          return;
-        }
-        socket.send(
-          JSON.stringify({
-            type: "heartbeat",
-            latitude: current.latitude,
-            longitude: current.longitude,
-          }),
-        );
-      };
-      beatRef.current = sendBeat;
-      const startBeats = () => {
-        window.clearInterval(timer);
-        if (document.hidden) return;
-        sendBeat();
-        timer = window.setInterval(sendBeat, 15_000);
-      };
-      const onVisibility = () => {
-        if (!ready) return;
-        if (document.hidden) {
-          window.clearInterval(timer);
-          return;
-        }
-        startBeats();
-      };
-      document.addEventListener("visibilitychange", onVisibility);
-      socket.onopen = () => {
-        setLink("connecting");
-        socket?.send(
-          JSON.stringify({ type: "auth", access_token: accessToken }),
-        );
-      };
-      socket.onmessage = (event) => {
-        let message: {
-          type?: string;
-          area?: string;
-          token?: string | null;
-        };
-        try {
-          message = JSON.parse(String(event.data)) as typeof message;
-        } catch {
-          return;
-        }
-        if (message.type === "ready") {
-          ready = true;
-          attempts = 0;
-          setLink("ready");
-          startBeats();
-          return;
-        }
-        if (message.type === "here" && message.area) {
-          setWritable(message.area);
-          // The reply restates the token, so a grant pushed by another API
-          // process still reaches this page on the next heartbeat.
-          if ("token" in message) setTokenArea(message.token ?? null);
-          return;
-        }
-        if (message.type === "token" && message.area) {
-          setTokenArea(message.area);
-          return;
-        }
-        if (message.type === "token_cleared") setTokenArea(null);
-      };
-      socket.onclose = () => {
-        window.clearInterval(timer);
-        document.removeEventListener("visibilitychange", onVisibility);
-        if (stop) return;
-        // Retry even when the socket never became ready: a cold start or a
-        // rejected handshake used to end the session for good.
-        setLink("connecting");
-        attempts += 1;
-        const delay = Math.min(15_000, 1000 * 2 ** Math.min(attempts, 4));
-        retry = window.setTimeout(connect, delay);
-      };
+    const schedule = (delayMs: number) => {
+      window.clearTimeout(timer);
+      if (stop || document.hidden) return;
+      timer = window.setTimeout(() => {
+        void beat();
+      }, delayMs);
     };
 
-    connect();
+    const beat = async () => {
+      const current = fixRef.current;
+      if (stop || document.hidden || !current || inFlight) return;
+      inFlight = true;
+      controller = new AbortController();
+      try {
+        const reply = await sendHeartbeat(
+          current.latitude,
+          current.longitude,
+          accessToken,
+          controller.signal,
+        );
+        if (stop) return;
+        attempts = 0;
+        setLink("ready");
+        setWritable(reply.area);
+        setTokenArea(reply.token ?? null);
+        const nextDelay =
+          !reply.token && typeof reply.retry_after === "number" && reply.retry_after > 0
+            ? Math.min(HEARTBEAT_INTERVAL_MS, Math.max(1_000, reply.retry_after * 1000 + 250))
+            : HEARTBEAT_INTERVAL_MS;
+        schedule(nextDelay);
+      } catch {
+        if (stop) return;
+        setLink("connecting");
+        attempts += 1;
+        const delay = Math.min(HEARTBEAT_INTERVAL_MS, 1000 * 2 ** Math.min(attempts, 4));
+        schedule(delay);
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const triggerBeat = (delayMs = 0) => {
+      if (stop || document.hidden) return;
+      if (delayMs <= 0) {
+        window.clearTimeout(timer);
+        void beat();
+      } else {
+        schedule(delayMs);
+      }
+    };
+
+    beatRef.current = triggerBeat;
+    const onVisibility = () => {
+      if (document.hidden) {
+        window.clearTimeout(timer);
+        return;
+      }
+      triggerBeat(0);
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    if (fixRef.current) triggerBeat(0);
+
     return () => {
       stop = true;
       beatRef.current = null;
-      window.clearInterval(timer);
-      window.clearTimeout(retry);
-      socket?.close();
+      window.clearTimeout(timer);
+      controller?.abort();
+      document.removeEventListener("visibilitychange", onVisibility);
       setWritable(null);
       setTokenArea(null);
       setLink("off");
@@ -307,82 +288,84 @@ export function VisitApp({ demo: forcedDemo = false }: { demo?: boolean }) {
   }, [demo]);
 
   useEffect(() => {
-    if (demo || !selected) return;
+    if (demo || !selected || !apiBase) return;
     const area = selected;
     let cancel = false;
-    if (!apiBase) {
-      return;
-    }
-    loadComments(area).then(
-      (next) => {
-        if (cancel) return;
-        setComments(next);
-        setListStatus("ready");
-      },
-      () => {
-        if (cancel) return;
-        setComments([]);
-        setListError("error.list");
-        setListStatus("error");
-      },
-    );
+    let timer = 0;
+
+    const refresh = (initial: boolean) => {
+      loadComments(area).then(
+        (next) => {
+          if (cancel) return;
+          setComments(next);
+          setListError(null);
+          setListStatus("ready");
+        },
+        () => {
+          if (cancel || !initial) return;
+          setComments([]);
+          setListError("error.list");
+          setListStatus("error");
+        },
+      );
+    };
+
+    const startPoll = () => {
+      window.clearInterval(timer);
+      if (document.hidden) return;
+      timer = window.setInterval(() => refresh(false), COMMENTS_POLL_MS);
+    };
+
+    const onVisibility = () => {
+      if (document.hidden) {
+        window.clearInterval(timer);
+        return;
+      }
+      refresh(false);
+      startPoll();
+    };
+
+    refresh(true);
+    startPoll();
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       cancel = true;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [demo, selected]);
 
   useEffect(() => {
     if (demo || !apiBase) return;
-    const source = new EventSource(eventsUrl(apiBase));
-    source.onmessage = (event) => {
-      let comment: {
-        id?: string;
-        text?: string;
-        area?: string;
-        created_at?: string;
-        count?: number;
-      };
-      try {
-        comment = JSON.parse(String(event.data)) as typeof comment;
-      } catch {
+    let timer = 0;
+
+    const pollAreas = () => {
+      if (document.hidden || !boundsRef.current) return;
+      void refreshAreas(boundsRef.current);
+    };
+
+    const startPoll = () => {
+      window.clearInterval(timer);
+      if (document.hidden) return;
+      timer = window.setInterval(pollAreas, AREAS_POLL_MS);
+    };
+
+    const onVisibility = () => {
+      if (document.hidden) {
+        window.clearInterval(timer);
         return;
       }
-      if (!comment.area || typeof comment.count !== "number") return;
-      const area = comment.area;
-      const count = comment.count;
-      if (comment.id && comment.text && comment.created_at && selectedRef.current === area) {
-        const posted = {
-          id: comment.id,
-          text: comment.text,
-          createdAt: comment.created_at,
-        };
-        setComments((current) =>
-          current.some((item) => item.id === posted.id)
-            ? current
-            : [...current, posted].sort((a, b) =>
-                a.createdAt.localeCompare(b.createdAt),
-              ),
-        );
-        setListError(null);
-        setListStatus("ready");
-      } else if (comment.id && !comment.text && selectedRef.current === area) {
-        const id = comment.id;
-        setComments((current) => current.filter((item) => item.id !== id));
-      }
-      setBusy((current) => {
-        const without = current.filter((cell) => cell.area !== area);
-        if (count < 2) return without;
-        const placed = parseArea(area);
-        if (!placed) return without;
-        const corner = southwest(placed, step);
-        return [
-          ...without,
-          { area, count, south: corner.latitude, west: corner.longitude },
-        ];
-      });
+      pollAreas();
+      startPoll();
     };
-    return () => source.close();
-  }, [demo, step]);
+
+    startPoll();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [demo]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -484,13 +467,19 @@ export function VisitApp({ demo: forcedDemo = false }: { demo?: boolean }) {
     : (writable ?? located);
 
   function rememberFix(latitude: number, longitude: number, fly: boolean) {
+    const prev = fixRef.current;
+    const prevArea = prev ? areaId(prev.latitude, prev.longitude, stepRef.current) : null;
+    const nextArea = areaId(latitude, longitude, stepRef.current);
     fixRef.current = { latitude, longitude };
     setFix({ latitude, longitude });
     if (fly && !flewRef.current) {
       flewRef.current = true;
       setFocus(`${latitude},${longitude}`);
     }
-    beatRef.current?.();
+    // Only send an immediate HTTP heartbeat on the first fix or when the block changes.
+    if (!prevArea || prevArea !== nextArea) {
+      beatRef.current?.(0);
+    }
   }
   const held =
     demo && (demoState === "token" || demoState === "other")
@@ -585,7 +574,7 @@ export function VisitApp({ demo: forcedDemo = false }: { demo?: boolean }) {
             </div>
           )}
           {authError ? <p className="sheet-error">{authError}</p> : null}
-          {!demo && session && link !== "ready" ? (
+          {!demo && session && fix && link !== "ready" ? (
             <p className="status-line">{t("status.connecting")}</p>
           ) : null}
           {!demo && session && !fix ? (
@@ -651,9 +640,21 @@ export function VisitApp({ demo: forcedDemo = false }: { demo?: boolean }) {
             if (!session || !writable || tokenArea !== writable) {
               throw new ApiError("error.tokenRequired");
             }
-            await postComment(writable, text, session.access_token);
+            const posted = await postComment(writable, text, session.access_token);
+            if (selectedRef.current === writable) {
+              setComments((current) =>
+                current.some((item) => item.id === posted.id)
+                  ? current
+                  : [...current, posted].sort((a, b) =>
+                      a.createdAt.localeCompare(b.createdAt),
+                    ),
+              );
+              setListError(null);
+              setListStatus("ready");
+            }
             setTokenArea(null);
             if (boundsRef.current) void refreshAreas(boundsRef.current);
+            beatRef.current?.(1_250);
           }}
         />
       ) : null}
